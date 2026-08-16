@@ -1,7 +1,8 @@
 """Base tool interface and registry.
 
 Each tool is a small class with a name, JSON-schema parameters, and a `run` method.
-The agent exposes all registered tools to the LLM via OpenAI function-calling.
+The agent exposes all registered tools to the LLM via OpenAI-compatible function-calling
+(the shared wire format used by OpenRouter, Groq, Gemini, and Ollama).
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ class Tool(Protocol):
 
 
 class ToolRegistry:
-    """Holds all available tools and converts them to OpenAI function schemas."""
+    """Holds all available tools and converts them to OpenAI-compatible function schemas."""
 
     def __init__(self):
         self._tools: dict[str, Tool] = {}
@@ -50,7 +51,11 @@ class ToolRegistry:
         return list(self._tools.values())
 
     def to_function_schemas(self) -> list[dict[str, Any]]:
-        """Return tools in OpenAI function-calling format."""
+        """Return tools in OpenAI-compatible function-calling format.
+
+        The envelope shape ({"type": "function", "function": {name, description, parameters}})
+        is the shared spec used by OpenRouter, Groq, Gemini, and Ollama.
+        """
         schemas = []
         for tool in self._tools.values():
             schema = {

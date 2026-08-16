@@ -1,6 +1,7 @@
 """Core agent loop — LLM ↔ tools ↔ verification.
 
-The agent maintains a conversation history of OpenAI-format messages.
+The agent maintains a conversation history in OpenAI-compatible Chat Completions
+format (the shared wire spec supported by OpenRouter, Groq, Gemini, and Ollama).
 After each LLM response that does NOT contain tool calls (i.e. the LLM
 believes it is done), the harness independently runs the verification
 command. If it fails, the error is fed back into the conversation.
@@ -133,20 +134,25 @@ class Agent:
                     for tc in tool_calls_json:
                         print(f"  → tool call: {tc['name']}({tc['arguments']})")
 
-            # Add assistant message to history
-            assistant_msg: dict[str, Any] = {"role": "assistant", "content": response.text}
-            if response.tool_calls:
-                assistant_msg["tool_calls"] = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(tc.arguments),
-                        },
-                    }
-                    for tc in response.tool_calls
-                ]
+            # Add assistant message to history — preserve provider metadata (e.g. thought_signature) if present
+            if response.raw_message:
+                assistant_msg: dict[str, Any] = dict(response.raw_message)
+                if "role" not in assistant_msg:
+                    assistant_msg["role"] = "assistant"
+            else:
+                assistant_msg = {"role": "assistant", "content": response.text}
+                if response.tool_calls:
+                    assistant_msg["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments),
+                            },
+                        }
+                        for tc in response.tool_calls
+                    ]
             self.messages.append(assistant_msg)
 
             # Execute tool calls if any
@@ -250,7 +256,9 @@ class Agent:
             status = "✅" if result.success else "❌"
             print(f"  {status} {tool_name}: {result_str[:200]}")
 
-        # Append tool result to conversation
+        # Append tool result using the standard OpenAI-compatible tool-result
+        # message format (role: "tool" + tool_call_id), which is the shared
+        # wire spec for OpenRouter, Groq, Gemini, and Ollama.
         self.messages.append(
             {
                 "role": "tool",

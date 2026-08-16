@@ -1,34 +1,154 @@
 # Harness Project — Coding Task Harness
 
-A simple Python CLI framework that runs an LLM-driven agent loop against a target codebase, guided by a YAML task spec, and verifies the result deterministically via a command. Every action is logged to a JSONL trace file. The harness is **provider-neutral** — it talks to any OpenAI-compatible API, with **Ollama as the default** (no API key needed).
+A lightweight Python CLI and framework that executes an autonomous, LLM-driven agent loop against target codebases. The agent receives a YAML task specification, explores and modifies the codebase using function tools, and evaluates its solution against an independent, deterministic verification command. Every request, response, tool call, and verification result is logged in structured JSONL trace format.
 
-## Architecture
+The harness is **provider-neutral** and compatible with any OpenAI-compatible API (including Hosted OpenRouter, Groq, Gemini via OpenAI endpoint, or local Ollama).
+
+---
+
+## Key Workflow
+
+The agent operates in a closed-loop iteration cycle until the verification command passes or max iterations are reached:
 
 ```
-harnessproject/
+                  ┌─────────────────────────────────────┐
+                  │          Task Spec (YAML)           │
+                  └──────────────────┬──────────────────┘
+                                     │
+                                     ▼
+               ┌───────────────────────────────────────────┐
+               │              LLM Agent Loop               │
+               └───────┬───────────────────────────▲───────┘
+                       │                           │
+         Emit Tool Call│                           │Tool Result
+                       ▼                           │
+               ┌───────────────────────────┐       │
+               │   Tool Execution Engine   ├───────┘
+               └──────────────┬────────────┘
+                              │
+                    No Tool Calls Emitted
+                    (Agent Claims Finish)
+                              │
+                              ▼
+               ┌───────────────────────────┐
+               │ Independent Verification  │
+               │    (e.g., pytest run)     │
+               └──────────────┬────────────┘
+                              │
+                ┌─────────────┴─────────────┐
+                │                           │
+          Passed (Exit 0)             Failed (Exit != 0)
+                │                           │
+                ▼                           ▼
+        ┌───────────────┐           ┌──────────────────┐
+        │ STATUS: SUCCESS│           │ Feed Output Back │
+        └───────────────┘           │   to Agent Loop  │
+                                    └──────────────────┘
+```
+
+1. **LLM Request**: Agent sends conversation history and tool JSON schemas to the model.
+2. **Inspect**: Model invokes tools (`list_files`, `search_files`, `read_file`, `git_status`, `git_diff`) to explore the repository.
+3. **Test / Diagnose**: Model runs shell commands (`run_command`) to run tests and analyze stack traces.
+4. **Edit**: Model modifies source code using find-and-replace (`edit_file`).
+5. **Verify**: When the model finishes making tool calls, the harness independently executes the `verification_command` in the target directory. If verification fails, stdout/stderr is returned to the model as feedback to retry.
+
+---
+
+## Project Structure
+
+```
+HarnessProject/
 ├── src/harnessproject/
-│   ├── config.py          — Config (model, base_url, api_key, max_iterations, etc.)
-│   ├── task.py            — TaskSpec (YAML parser)
-│   ├── trace.py           — TraceLogger (JSONL)
-│   ├── llm.py             — LLMClient (OpenAI-compatible)
-│   ├── evaluator.py       — Evaluator (runs verification command)
-│   ├── agent.py           — Agent (core loop: LLM ↔ tools ↔ verification)
-│   └── tools/             — Tool registry + 7 built-in tools
-│       ├── list_files     — List directory contents
-│       ├── search_files   — Regex search across files
-│       ├── read_file      — Read file with optional line range
-│       ├── edit_file      — Find-and-replace edit
-│       ├── run_command    — Execute shell command
-│       ├── git_status     — Git working tree status
-│       └── git_diff       — Git diff of changes
+│   ├── __main__.py       # CLI entry point (argparse)
+│   ├── agent.py          # Core agent loop (LLM ↔ tools ↔ verification)
+│   ├── config.py         # Provider resolution, model, API key & env loading
+│   ├── evaluator.py      # Subprocess verification command runner
+│   ├── llm.py            # OpenAI-compatible API client & tool call parser
+│   ├── task.py           # YAML task spec parser & validator
+│   ├── trace.py          # Structured JSONL event logger
+│   └── tools/            # Tool registry & built-in execution tools
+│       ├── base.py       # Tool protocol & registry (OpenAI schema export)
+│       ├── edit_file.py  # Precise search-and-replace file editor
+│       ├── git_tools.py  # Git status & diff utilities
+│       ├── list_files.py # Directory structure inspector
+│       ├── read_file.py  # Line-numbered file reader
+│       ├── run_command.py# Sandboxed shell command execution
+│       └── search_files.py# Regex pattern search across repository
 ├── examples/
-│   ├── demo_repo/         — Minimal Python project with a bug to fix
-│   └── task_specs/        — YAML task specifications
-└── tests/
-    └── test_harness.py    — Tests (no LLM required)
+│   ├── demo_repo/        # Python calculator project with failing test
+│   └── task_specs/       # Sample YAML task specifications
+├── tests/
+│   └── test_harness.py   # Harness unit test suite (no LLM required)
+├── plan.md               # Architecture & design document
+└── pyproject.toml        # Package manifest and dependencies
 ```
 
-## Installation
+---
+
+## Available Tools
+
+The agent interacts with the target codebase strictly through function-calling schemas exposed by `ToolRegistry`:
+
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `list_files` | List files and subdirectories | `path` |
+| `search_files` | Regex pattern search across codebase | `query`, `path` |
+| `read_file` | Read file content with line numbers | `path`, `start_line`, `end_line` |
+| `edit_file` | Unique string find-and-replace edit | `path`, `old_string`, `new_string` |
+| `run_command` | Execute shell command in target directory | `command` |
+| `git_status` | View target repo working tree status | None |
+| `git_diff` | View target repo uncommitted changes | `path` |
+
+---
+
+## Provider & Configuration Setup
+
+The harness resolves LLM provider settings automatically via environment variables or CLI flags using the following priority order:
+
+1. `OPENAI_BASE_URL` — Any explicit OpenAI-compatible endpoint (OpenRouter, Groq, Gemini OpenAI endpoint, local vLLM, etc.)
+2. `OPENROUTER_BASE_URL` — Explicit OpenRouter endpoint
+3. `OPENROUTER_API_KEY` — Automatically targets OpenRouter (`https://openrouter.ai/api/v1`)
+4. **Default** — Local Ollama instance (`http://localhost:11434/v1`)
+
+### Environment Variables
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `OPENAI_BASE_URL` | Base URL for OpenAI-compatible endpoint | `http://localhost:11434/v1` (Ollama) |
+| `OPENAI_API_KEY` | Provider API key | `ollama` (dummy placeholder for local) |
+| `OPENROUTER_API_KEY` | OpenRouter API key | — |
+| `HARNESS_MODEL` | Default model identifier | `qwen/qwen-2.5-coder-7b-instruct` |
+| `HARNESS_MAX_ITERATIONS` | Maximum agent turns | `15` |
+| `HARNESS_COMMAND_TIMEOUT` | Command timeout in seconds | `60` |
+
+### Provider Configuration Examples
+
+#### Hosted Gemini (via OpenAI-compatible endpoint)
+Gemini models support native tool calling and thought signatures through Google's OpenAI-compatible endpoint:
+
+```bash
+export OPENAI_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
+export OPENAI_API_KEY="your-gemini-api-key"
+harness run examples/task_specs/fix_bug_bucket_sort.yaml --model gemini-2.5-flash
+```
+
+#### OpenRouter
+```bash
+export OPENROUTER_API_KEY="sk-or-v1-..."
+harness run examples/task_specs/fix_bug.yaml --model qwen/qwen-2.5-coder-7b-instruct
+```
+
+#### Local Ollama (Last-Resort Fallback)
+```bash
+ollama run qwen2.5-coder:7b
+harness run examples/task_specs/fix_bug.yaml --model qwen2.5-coder:7b
+```
+
+---
+
+## Installation & Testing
+
+### Installation
 
 ```bash
 uv venv
@@ -36,59 +156,101 @@ source .venv/bin/activate
 uv pip install -e . pytest
 ```
 
-## Usage
+### Running Unit Tests
 
-### Option A — Local Ollama (default, no API key needed)
+The harness includes 23 unit tests validating task spec parsing, trace logging, configuration resolution, tool registries, file editing algorithms, and evaluator pass/fail mechanics.
 
 ```bash
-# Start Ollama locally (it serves on http://localhost:11434/v1)
-ollama run qwen2.5-coder:7b
-
-# Run the harness — no flags needed, it auto-discovers Ollama
-harness run examples/task_specs/fix_bug.yaml --verbose
+pytest -q
+# Output: 23 passed in 0.05s
 ```
 
-### Option B — OpenRouter (cloud)
+---
+
+## Task Specification Format
+
+Task specifications are defined as simple YAML files:
+
+```yaml
+name: fix_bucketsort_bug
+description: |
+  There is a bug in python_programs/bucketsort.py. The bucketsort function
+  does not correctly sort the array. Find the bug by running tests, read the
+  source file, fix the function, and verify by running the test suite.
+target_dir: /path/to/target/repository
+verification_command: pytest python_testcases/test_bucketsort.py
+max_iterations: 15
+files:
+  - python_programs/bucketsort.py
+```
+
+---
+
+## Trace & Logging Format
+
+Every session generates an append-only JSONL log under `traces/<task_name>-<timestamp>.jsonl`. Each entry records a discrete event type:
+
+- `harness_start`: Session configuration (`model`, `base_url`, `max_iterations`, `target_dir`).
+- `llm_request`: Exact message payload and tools passed to model.
+- `llm_response`: Model text output and tool calls emitted.
+- `tool_start` / `tool_result`: Tool execution arguments, success flag, and output payload.
+- `verification`: Command executed, exit code, stdout, stderr, and pass/fail state.
+- `summary`: Final outcome (`success` or `failure`), turn count, and termination reason.
+
+---
+
+## End-to-End Task Verification Example
+
+### Benchmark: QuixBugs `bucketsort` Fix
+
+The harness was executed on the QuixBugs benchmark task `fix_bucketsort_bug`:
 
 ```bash
-harness run examples/task_specs/fix_bug.yaml \
-  --base-url https://openrouter.ai/api/v1 \
-  --api-key sk-or-... \
-  --model qwen/qwen-2.5-coder-7b-instruct \
+harness run examples/task_specs/fix_bug_bucket_sort.yaml \
+  --base-url https://generativelanguage.googleapis.com/v1beta/openai/ \
+  --api-key "$GEMINI_API_KEY" \
+  --model gemini-2.5-flash \
   --verbose
 ```
 
-### Environment variables
+#### Successful Execution Flow Recorded in Trace:
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `OPENAI_BASE_URL` | OpenAI-compatible API endpoint | `http://localhost:11434/v1` (Ollama) |
-| `OPENAI_API_KEY` | API key (not needed for local Ollama) | — |
-| `HARNESS_MODEL` | Model name (Ollama pulls by name) | `qwen2.5-coder:7b` |
-| `HARNESS_MAX_ITERATIONS` | Max agent iterations | `15` |
-| `HARNESS_TARGET_DIR` | Default target directory | `.` |
-| `OPENROUTER_BASE_URL` | OpenRouter endpoint (fallback) | — |
-| `OPENROUTER_API_KEY` | OpenRouter API key (fallback) | — |
+1. **Inspect & Test**: The agent executed `run_command("pytest python_testcases/test_bucketsort.py")` and detected failing assertions.
+2. **Diagnose**: The agent invoked `read_file("python_programs/bucketsort.py")` to inspect the bucket placement indexing logic.
+3. **Edit**: The agent executed `edit_file` to fix the off-by-one / count array indexing calculation.
+4. **Verify**: The harness automatically ran `pytest python_testcases/test_bucketsort.py`.
+5. **Result**: All **7/7** test cases passed (`exit_code = 0`), and the harness logged `STATUS: success`.
 
-### Task spec format
+---
 
-```yaml
-name: fix_multiply_bug          # short identifier (used in trace filename)
-description: |                   # natural-language task description for the LLM
-  Fix the bug in math_utils.py...
-target_dir: examples/demo_repo  # codebase to work on
-verification_command: pytest -q # run after each LLM turn; must exit 0 for success
-max_iterations: 15              # optional override of CLI default
-files: [calculator/math_utils.py]  # optional hints for the LLM
-```
+## How to Extend
 
-### Trace files
+### Adding a New Tool
 
-After each run, a JSONL trace is written to `traces/<task_name>-<timestamp>.jsonl`. Events include:
+1. Create a tool class in `src/harnessproject/tools/` implementing the `Tool` protocol:
+   ```python
+   class MyTool:
+       name = "my_tool"
+       description = "Description for the LLM"
+       parameters = {
+           "type": "object",
+           "properties": {"arg": {"type": "string"}},
+           "required": ["arg"],
+       }
 
-- `harness_start` — session metadata
-- `llm_request` — full conversation sent to the LLM
-- `llm_response` — text response + tool calls
-- `tool_start` / `tool_result` — each tool invocation
-- `verification` — verification command result
-- `summary` — final status (success/failure)
+       def run(self, target_dir: Path, arg: str) -> ToolResult:
+           return ToolResult(content="result")
+   ```
+2. Register the tool in `build_default_registry()` inside `src/harnessproject/tools/__init__.py`.
+
+### Adding a New Task Spec
+
+Create a YAML spec in `examples/task_specs/my_task.yaml` defining `name`, `description`, `target_dir`, and `verification_command`. Run with `harness run examples/task_specs/my_task.yaml`.
+
+---
+
+## Current Limitations
+
+- **Single-Agent Architecture**: Operates as a single agent loop without multi-agent consensus or sub-agent delegation.
+- **Deterministic Verification**: Relies on command exit code (`0` vs `!= 0`); does not include an LLM evaluator judge.
+- **Text Find-and-Replace**: `edit_file` requires unique string matches within the target file.

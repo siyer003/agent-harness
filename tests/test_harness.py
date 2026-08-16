@@ -113,7 +113,9 @@ class TestConfig:
         config = Config.from_env()
         assert config.model == Config.model
         assert config.base_url == "http://localhost:11434/v1"  # Ollama default
-        assert config.api_key == ""
+        # The openai SDK rejects an empty api_key, so the Ollama fallback uses
+        # a dummy placeholder that is never sent to any endpoint.
+        assert config.api_key == "ollama"
         assert config.max_iterations == 15
 
     def test_openai_base_url_overrides_ollama_default(self, monkeypatch):

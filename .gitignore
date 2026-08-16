@@ -10,3 +10,6 @@ traces/
 
 # Virtual environments
 .venv
+
+# Task/state tracking files
+fix.md

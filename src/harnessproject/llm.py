@@ -1,4 +1,9 @@
-"""LLM client — wraps the OpenAI SDK for function calling against OpenRouter or Ollama."""
+"""LLM client — wraps the OpenAI SDK for function calling.
+
+Works with any OpenAI-compatible Chat Completions endpoint:
+OpenRouter, Groq, Gemini (via https://generativelanguage.googleapis.com/v1beta/openai/),
+and Ollama (last-resort local fallback).
+"""
 
 from __future__ import annotations
 
@@ -8,12 +13,7 @@ from typing import Any
 import uuid
 import re
 
-from openai import AsyncOpenAI, OpenAI
-from openai.types.chat import (
-    ChatCompletionMessage,
-    ChatCompletionMessageFunctionToolCall,
-    ChatCompletionMessageToolCall,
-)
+from openai import OpenAI
 
 @dataclass
 class ToolCall:
@@ -29,6 +29,7 @@ class LLMResponse:
 
     text: str
     tool_calls: list[ToolCall] | None = None
+    raw_message: dict[str, Any] | None = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -37,7 +38,7 @@ class LLMResponse:
 class LLMClient:
     """OpenAI-compatible client with function calling support."""
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: int = 300):
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: int = 60):
         self.model = model
         self._client = OpenAI(
             base_url=base_url,
@@ -63,7 +64,7 @@ class LLMClient:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": 8192,
+            "max_tokens": 4096,
             "temperature": 0.1,
         }
         if tool_schemas:
@@ -71,9 +72,17 @@ class LLMClient:
             kwargs["tool_choice"] = "auto"
 
         response = self._client.chat.completions.create(**kwargs)
-        msg: ChatCompletionMessage = response.choices[0].message
+        msg: Any = response.choices[0].message
         print("CONTENT:", msg.content)
         print("TOOL_CALLS:", msg.tool_calls)
+
+        # Helper to dump raw message dict while stripping None fields if needed
+        raw_msg: dict[str, Any] | None = None
+        if hasattr(msg, "model_dump"):
+            raw_msg = msg.model_dump(exclude_none=True)
+        elif isinstance(msg, dict):
+            raw_msg = msg
+
         # Preferred path: provider returned native tool calls.
         native_calls = self._parse_native_tool_calls(msg)
 
@@ -81,6 +90,7 @@ class LLMClient:
             return LLMResponse(
                 text=msg.content or "",
                 tool_calls=native_calls,
+                raw_message=raw_msg,
             )
         tool_names = {
             schema["function"]["name"]
@@ -94,12 +104,14 @@ class LLMClient:
             return LLMResponse(
                 text="",
                 tool_calls=[text_call],
+                raw_message=raw_msg,
             )
 
         # Normal text response.
         return LLMResponse(
             text=msg.content or "",
             tool_calls=[],
+            raw_message=raw_msg,
         )
         # return LLMResponse(
         #     text=msg.content or "",
@@ -108,9 +120,14 @@ class LLMClient:
 
     def _parse_native_tool_calls(
         self,
-        msg: ChatCompletionMessage,
+        msg: Any,
     ) -> list[ToolCall]:
-        """Convert provider-native tool calls into our internal format."""
+        """Convert provider-native tool calls into our internal format.
+
+        Uses duck-typing rather than isinstance checks so any OpenAI-compatible
+        provider (OpenRouter, Groq, Gemini, Ollama) is handled correctly
+        regardless of the exact SDK object type returned.
+        """
 
         if not msg.tool_calls:
             return []
@@ -118,17 +135,22 @@ class LLMClient:
         calls: list[ToolCall] = []
 
         for call in msg.tool_calls:
-            if not isinstance(call, ChatCompletionMessageFunctionToolCall):
+            fn = getattr(call, "function", None)
+            if fn is None:
+                continue
+            name = getattr(fn, "name", None)
+            raw_args = getattr(fn, "arguments", None)
+            if not isinstance(name, str):
                 continue
             try:
-                arguments = json.loads(call.function.arguments)
+                arguments = json.loads(raw_args) if raw_args else {}
             except (json.JSONDecodeError, TypeError):
                 arguments = {}
 
             calls.append(
                 ToolCall(
                     id=call.id,
-                    name=call.function.name,
+                    name=name,
                     arguments=arguments,
                 )
             )

@@ -1,15 +1,16 @@
 """Configuration for the harness — model, API, iteration limits, paths.
 
 The harness is provider-neutral: it communicates with any OpenAI-compatible
-API at the configured `base_url`. Provider resolution priority:
+API at the configured `base_url`. Provider resolution priority (highest first):
 
-1. OPENAI_BASE_URL  — explicit OpenAI-compatible endpoint (covers Ollama,
-                       RunPod, local vLLM, etc.)
-2. OPENROUTER_BASE_URL — OpenRouter
-3. Default           — Ollama at http://localhost:11434/v1
+1. OPENAI_BASE_URL  — explicit OpenAI-compatible endpoint (OpenRouter, Groq,
+                       Gemini, RunPod, local vLLM, Ollama, etc.)
+2. OPENROUTER_BASE_URL — OpenRouter explicit base URL
+3. OPENROUTER_API_KEY alone — auto-configures OpenRouter base URL
+4. Default           — Ollama at http://localhost:11434/v1 (last resort)
 
-API key priority: OPENAI_API_KEY → OPENROUTER_API_KEY → empty (no key
-needed for local Ollama).
+API key resolution (tried in order, first non-empty wins):
+  OPENAI_API_KEY → OPENROUTER_API_KEY → "" (empty; Ollama uses a dummy placeholder)
 """
 
 from __future__ import annotations
@@ -20,8 +21,9 @@ from datetime import datetime
 from pathlib import Path
 
 
-# Default model — Ollama naming convention (provider-neutral default).
-DEFAULT_MODEL = "qwen2.5-coder:14b"
+# Default model — OpenRouter/hosted provider model ID.
+# Override via --model or HARNESS_MODEL env var (e.g. "qwen2.5-coder:7b" for Ollama).
+DEFAULT_MODEL = "qwen/qwen-2.5-coder-7b-instruct"
 
 # Default to Ollama running locally.
 OLLAMA_BASE_URL = "http://localhost:11434/v1"
@@ -45,32 +47,44 @@ class Config:
         """Build a config from environment variables, with kwargs overriding.
 
         Provider resolution chain (highest priority first):
-          OPENAI_BASE_URL → OPENROUTER_BASE_URL → Ollama default
+          1. OPENAI_BASE_URL       — any explicit OpenAI-compatible endpoint
+          2. OPENROUTER_BASE_URL   — OpenRouter explicit base URL
+          3. OPENROUTER_API_KEY    — auto-configures OpenRouter (no base URL needed)
+          4. Default               — Ollama at http://localhost:11434/v1 (last resort)
+
+        API key resolution (first non-empty wins, applied after URL resolution):
+          OPENAI_API_KEY → OPENROUTER_API_KEY
         """
         openai_base = os.environ.get("OPENAI_BASE_URL", "")
         openrouter_base = os.environ.get("OPENROUTER_BASE_URL", "")
-        if openai_base:
-            base_url, api_key, source = (
-                openai_base,
-                os.environ.get("OPENAI_API_KEY", ""),
-                "OPENAI_BASE_URL",
-            )
-        elif openrouter_base:
-            base_url, api_key, source = (
-                openrouter_base,
-                os.environ.get("OPENROUTER_API_KEY", ""),
-                "OPENROUTER_BASE_URL",
-            )
-        else:
-            # Ollama ignores the key entirely, but the openai SDK's client
-            # constructor rejects an empty/None api_key outright — this
-            # placeholder exists only to satisfy that check.
-            base_url, api_key, source = OLLAMA_BASE_URL, "ollama", "default (Ollama)"
-        model = os.environ.get("HARNESS_MODEL", cls.model)
+        openrouter_key = os.environ.get("OPENROUTER_API_KEY", "")
 
-        # Fall back to local Ollama if no provider base URL was specified.
-        if not base_url:
+        if openai_base:
+            base_url = openai_base
+        elif openrouter_base:
+            base_url = openrouter_base
+        elif openrouter_key:
+            # OPENROUTER_API_KEY alone is sufficient to target OpenRouter.
+            base_url = "https://openrouter.ai/api/v1"
+        else:
             base_url = OLLAMA_BASE_URL
+
+        # Consolidated key fallback: OPENAI_API_KEY → OPENROUTER_API_KEY.
+        # Applied regardless of which URL branch was taken so that, e.g., a
+        # user who points OPENAI_BASE_URL at OpenRouter can still rely on
+        # OPENROUTER_API_KEY without also setting OPENAI_API_KEY.
+        api_key = (
+            os.environ.get("OPENAI_API_KEY", "")
+            or openrouter_key
+        )
+
+        if not api_key and base_url == OLLAMA_BASE_URL:
+            # Ollama ignores the key entirely, but the openai SDK's client
+            # constructor rejects an empty string — "ollama" is a dummy value
+            # used solely to satisfy that requirement and is never sent.
+            api_key = "ollama"
+
+        model = os.environ.get("HARNESS_MODEL", cls.model)
 
         defaults = dict(
             model=model,
