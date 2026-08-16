@@ -1,0 +1,11 @@
+name: fix_bfs_bug
+description: |
+  There is a bug in the python_programs/breadth_first_search.py file. The breadth_first_search function
+  does not correctly traverse the graph. Find the bug by running the tests,
+  read the relevant source file, fix the breadth_first_search function so it returns the
+  correct traversal, and verify by running the test suite. Do not change the intended behavior or API. 
+  Make the smallest change necessary to fix the bug.
+target_dir: /Users/zoro/TestCaseRepo/QuixBugs
+verification_command: pytest /Users/zoro/TestCaseRepo/QuixBugs/python_testcases/test_breadth_first_search.py
+max_iterations: 15
+files: [python_programs/breadth_first_search.py] 

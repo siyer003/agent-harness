@@ -1,0 +1,9 @@
+name: fix_multiply_bug
+description: |
+  There is a bug in the calculator/math_utils.py file. The multiply function
+  does not correctly multiply two numbers. Find the bug by running the tests,
+  read the relevant source file, fix the multiply function so it returns the
+  correct product, and verify by running the test suite.
+target_dir: examples/demo_repo
+verification_command: pytest -q
+max_iterations: 15
