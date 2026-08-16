@@ -2,7 +2,7 @@
 
 A lightweight Python CLI and framework that executes an autonomous, LLM-driven agent loop against target codebases. The agent receives a YAML task specification, explores and modifies the codebase using function tools, and evaluates its solution against an independent, deterministic verification command. Every request, response, tool call, and verification result is logged in structured JSONL trace format.
 
-The harness is **provider-neutral** and compatible with any OpenAI-compatible API (including Hosted OpenRouter, Groq, Gemini via OpenAI endpoint, or local Ollama).
+The harness is **provider-neutral** and designed to work with OpenAI-compatible APIs (including Hosted OpenRouter, Groq, Gemini via OpenAI endpoint, or local Ollama).
 
 ---
 
@@ -72,7 +72,7 @@ HarnessProject/
 │       ├── git_tools.py  # Git status & diff utilities
 │       ├── list_files.py # Directory structure inspector
 │       ├── read_file.py  # Line-numbered file reader
-│       ├── run_command.py# Sandboxed shell command execution
+│       ├── run_command.py# Shell command execution with timeout
 │       └── search_files.py# Regex pattern search across repository
 ├── examples/
 │   ├── demo_repo/        # Python calculator project with failing test
@@ -158,11 +158,11 @@ uv pip install -e . pytest
 
 ### Running Unit Tests
 
-The harness includes 23 unit tests validating task spec parsing, trace logging, configuration resolution, tool registries, file editing algorithms, and evaluator pass/fail mechanics.
+The harness includes 26 unit tests validating task spec parsing, trace logging, configuration resolution, tool registries, file editing algorithms, and evaluator pass/fail mechanics.
 
 ```bash
 pytest -q
-# Output: 23 passed in 0.05s
+# Output: 26 passed in 0.05s
 ```
 
 ---
@@ -199,27 +199,30 @@ Every session generates an append-only JSONL log under `traces/<task_name>-<time
 
 ---
 
-## End-to-End Task Verification Example
+## Verified Runs
 
-### Benchmark: QuixBugs `bucketsort` Fix
+The harness has been run against both QuixBugs benchmark tasks and a custom-authored task designed to be more representative of real-world bugs (a multi-file, business-logic error spanning discount-stacking rules across `inventory.py` and `orders.py`, rather than a single-line syntax fix like most QuixBugs cases).
 
-The harness was executed on the QuixBugs benchmark task `fix_bucketsort_bug`:
+| Task | Type | Model | Result |
+|---|---|---|---|
+| `bucketsort` | QuixBugs | Gemini 2.5 Flash | ✅ Pass (7/7 tests) |
+| Order discount stacking | Custom | Llama 3.3 70B (Groq) | ✅ Pass (6/6 tests, 4 turns) |
+| QuixBugs task | QuixBugs | Qwen 7B (Ollama, local) | ✅ Pass (6/6 tests, 8 turns) |
+| Manual task | Custom | Qwen 7B (Ollama, local) | ✅ Pass (6/6 tests, 8 turns) |
 
-```bash
-harness run examples/task_specs/fix_bug_bucket_sort.yaml \
-  --base-url https://generativelanguage.googleapis.com/v1beta/openai/ \
-  --api-key "$GEMINI_API_KEY" \
-  --model gemini-2.5-flash \
-  --verbose
-```
+Raw traces for every run are logged under `traces/`.
 
-#### Successful Execution Flow Recorded in Trace:
+### A Bug the Harness Itself Surfaced
 
-1. **Inspect & Test**: The agent executed `run_command("pytest python_testcases/test_bucketsort.py")` and detected failing assertions.
-2. **Diagnose**: The agent invoked `read_file("python_programs/bucketsort.py")` to inspect the bucket placement indexing logic.
-3. **Edit**: The agent executed `edit_file` to fix the off-by-one / count array indexing calculation.
-4. **Verify**: The harness automatically ran `pytest python_testcases/test_bucketsort.py`.
-5. **Result**: All **7/7** test cases passed (`exit_code = 0`), and the harness logged `STATUS: success`.
+The first attempt at the discount-stacking task failed repeatedly against a hosted 70B model — not because the model misdiagnosed the bug (it correctly identified the fix on turn 1), but because the agent loop was passing an entire turn's tool calls (e.g. `read_file` + `edit_file`) to the model in a single batch. This meant `edit_file` was constructed against *guessed* file content rather than what `read_file` had just actually returned, causing repeated string-mismatch failures.
+
+Fixed by enforcing exactly one tool call per LLM turn at the runtime level (not relying on prompting alone), since `parallel_tool_calls: false` was not suitable as a provider-neutral solution because support and request validation differ across the OpenAI-compatible endpoints tested. Also fixed: the agent was inventing plausible-looking test-runner commands instead of using the task spec's exact `verification_command`, and a `NO TESTS RAN` result could previously be misread as a passing verification (exit code 0 with zero tests collected).
+
+### Local Models (Ollama)
+
+Small local models (Qwen 7B/14B) were noticeably less reliable at tool-calling than hosted 70B+ models — inconsistent at locating the right files and prone to malformed or misaligned edit calls, even after the sequential-execution fix above. This is consistent with the project's design stance: Ollama is a last-resort fallback, not the primary target for this harness. Provider-agnostic architecture is what made this comparison possible to run at all.
+
+Eval coverage is still small and actively growing.
 
 ---
 
@@ -254,3 +257,4 @@ Create a YAML spec in `examples/task_specs/my_task.yaml` defining `name`, `descr
 - **Single-Agent Architecture**: Operates as a single agent loop without multi-agent consensus or sub-agent delegation.
 - **Deterministic Verification**: Relies on command exit code (`0` vs `!= 0`); does not include an LLM evaluator judge.
 - **Text Find-and-Replace**: `edit_file` requires unique string matches within the target file.
+- **Command Execution Isolation**: `run_command` executes commands on the host with the harness process's permissions; it is not a security sandbox.

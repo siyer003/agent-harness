@@ -1,0 +1,16 @@
+name: fix_order_discount_stacking
+description: |
+  The order processing module in order_placement/orders.py incorrectly calculates the total
+  price when a customer qualifies for both a bulk purchase discount and a
+  loyalty discount. The two discounts are meant to stack multiplicatively
+  (bulk discount applied first, then loyalty discount applied to the
+  already-discounted price), but one test case fails because the current
+  logic does not combine them correctly. Run the test suite to find the
+  failing case, read orders.py to understand the current discount logic,
+  fix calculate_line_total so bulk and loyalty discounts stack correctly,
+  and verify all tests pass.
+target_dir: examples/demo_repo
+verification_command: pytest test_orders.py -v
+max_iterations: 15
+files:
+  - order_placement/orders.py

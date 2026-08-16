@@ -65,10 +65,21 @@ class Evaluator:
                 command=command,
             )
 
+        stdout = proc.stdout
+        stderr = proc.stderr
+        exit_code = proc.returncode
+
+        passed = exit_code == 0
+        if passed:
+            combined_output = (stdout + "\n" + stderr).lower()
+            if "no tests ran" in combined_output or "collected 0 items" in combined_output:
+                passed = False
+                stderr = (stderr + "\n" if stderr else "") + "Verification failed: No tests were run."
+
         return VerificationResult(
-            passed=proc.returncode == 0,
-            exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            passed=passed,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
             command=command,
         )

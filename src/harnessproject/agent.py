@@ -43,6 +43,7 @@ Guidelines:
 - Always verify your edits before considering a step complete.
 - If a test fails, read the error output, fix the issue, and re-test.
 - Be thorough: read relevant files fully before editing.
+- Output at most ONE tool call per response turn. Wait for tool results before making dependent calls.
 - The verification runs independently of your confidence — make sure it actually passes.
 - Do not create tests or change the intended behavior of existing code unless explicitly instructed.
 - Read the task description carefully and follow it exactly.
@@ -134,33 +135,43 @@ class Agent:
                     for tc in tool_calls_json:
                         print(f"  → tool call: {tc['name']}({tc['arguments']})")
 
-            # Add assistant message to history — preserve provider metadata (e.g. thought_signature) if present
+            # Add assistant message to history and execute only the first tool call sequentially if any
+            if response.tool_calls:
+                first_call = response.tool_calls[0]
+                if response.raw_message:
+                    assistant_msg: dict[str, Any] = dict(response.raw_message)
+                    if "role" not in assistant_msg:
+                        assistant_msg["role"] = "assistant"
+                    if "tool_calls" in assistant_msg and assistant_msg["tool_calls"]:
+                        assistant_msg["tool_calls"] = assistant_msg["tool_calls"][:1]
+                else:
+                    assistant_msg = {
+                        "role": "assistant",
+                        "content": response.text,
+                        "tool_calls": [
+                            {
+                                "id": first_call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": first_call.name,
+                                    "arguments": json.dumps(first_call.arguments),
+                                },
+                            }
+                        ],
+                    }
+                self.messages.append(assistant_msg)
+                self._execute_tool(first_call)
+                # Loop back to let the LLM see the result of this single tool execution
+                continue
+
+            # No tool calls in response — preserve assistant text message
             if response.raw_message:
-                assistant_msg: dict[str, Any] = dict(response.raw_message)
+                assistant_msg = dict(response.raw_message)
                 if "role" not in assistant_msg:
                     assistant_msg["role"] = "assistant"
             else:
                 assistant_msg = {"role": "assistant", "content": response.text}
-                if response.tool_calls:
-                    assistant_msg["tool_calls"] = [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": json.dumps(tc.arguments),
-                            },
-                        }
-                        for tc in response.tool_calls
-                    ]
             self.messages.append(assistant_msg)
-
-            # Execute tool calls if any
-            if response.tool_calls:
-                for tc in response.tool_calls:
-                    self._execute_tool(tc)
-                # Loop back — the LLM may continue or finish
-                continue
             # Empty response does NOT mean the task is complete.
             if not response.text.strip():
                 if self.config.verbose:
@@ -215,6 +226,8 @@ class Agent:
 
     def _build_system_prompt(self) -> str:
         prompt = SYSTEM_PROMPT
+        if self.task.verification_command:
+            prompt += f"\nVerification command for this task: {self.task.verification_command}\n"
         if self.task.files:
             prompt += f"\nFocus on these files: {', '.join(self.task.files)}\n"
         if self.task.directories:
